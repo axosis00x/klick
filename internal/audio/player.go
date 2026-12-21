@@ -2,7 +2,7 @@
 package audio
 
 import (
-	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
@@ -11,11 +11,14 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"klick/internal/config"
 )
 
 const sampleRate = "48000"
+const frameSamples = 240 // five milliseconds at 48 kHz
+const frameBytes = frameSamples * 2 * 2
 
 // Player keeps one PipeWire playback stream open and pre-decodes pack sounds.
 type Player struct {
@@ -28,10 +31,11 @@ type Player struct {
 	queue    chan []byte
 	done     chan struct{}
 	dropped  atomic.Uint64
+	closed   bool
 }
 
 func New(pack *config.Pack, dir string) (*Player, error) {
-	p := &Player{sounds: make(map[uint16][]byte), rng: rand.New(rand.NewSource(1)), queue: make(chan []byte, 64), done: make(chan struct{})}
+	p := &Player{sounds: make(map[uint16][]byte), rng: rand.New(rand.NewSource(1)), queue: make(chan []byte, 32), done: make(chan struct{})}
 	cache := make(map[string][]byte)
 	decode := func(name string) ([]byte, error) {
 		if pcm, ok := cache[name]; ok {
@@ -76,21 +80,102 @@ func New(pack *config.Pack, dir string) (*Player, error) {
 		return nil, fmt.Errorf("start PipeWire playback stream: %w", err)
 	}
 	p.input, p.command = stdin, cmd
-	go func() {
-		defer close(p.done)
-		for pcm := range p.queue {
-			_, _ = io.Copy(p.input, bytes.NewReader(pcm))
-		}
-	}()
+	go p.mix()
 	return p, nil
 }
 
+type voice struct {
+	pcm    []byte
+	offset int
+}
+
+func (p *Player) mix() {
+	defer close(p.done)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	voices := make([]voice, 0, 32)
+	closed := false
+	for {
+		select {
+		case pcm, ok := <-p.queue:
+			if !ok {
+				closed = true
+			} else {
+				if len(voices) >= 32 {
+					voices = voices[1:]
+					p.dropped.Add(1)
+				}
+				voices = append(voices, voice{pcm: pcm})
+			}
+		case <-ticker.C:
+		forDrain:
+			for {
+				select {
+				case pcm, ok := <-p.queue:
+					if !ok {
+						closed = true
+						break forDrain
+					}
+					if len(voices) >= 32 {
+						voices = voices[1:]
+						p.dropped.Add(1)
+					}
+					voices = append(voices, voice{pcm: pcm})
+				default:
+					break forDrain
+				}
+			}
+			mixed := make([]int32, frameBytes/2)
+			active := voices[:0]
+			for _, v := range voices {
+				end := v.offset + frameBytes
+				if end > len(v.pcm) {
+					end = len(v.pcm)
+				}
+				for pos := v.offset; pos+1 < end; pos += 2 {
+					mixed[(pos-v.offset)/2] += int32(int16(binary.LittleEndian.Uint16(v.pcm[pos : pos+2])))
+				}
+				v.offset = end
+				if v.offset < len(v.pcm) {
+					active = append(active, v)
+				}
+			}
+			voices = active
+			frame := make([]byte, frameBytes)
+			gain := int32(len(voices))
+			if gain < 1 {
+				gain = 1
+			}
+			for i, sample := range mixed {
+				sample /= gain
+				if sample > 32767 {
+					sample = 32767
+				}
+				if sample < -32768 {
+					sample = -32768
+				}
+				binary.LittleEndian.PutUint16(frame[i*2:i*2+2], uint16(int16(sample)))
+			}
+			if _, err := p.input.Write(frame); err != nil {
+				log.Printf("PipeWire stream write failed: %v", err)
+				return
+			}
+			if closed && len(voices) == 0 {
+				return
+			}
+		}
+	}
+}
+
 func (p *Player) Play(code uint16) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
 	pcm := p.sounds[code]
 	if len(pcm) == 0 && len(p.defaults) > 0 {
-		p.mu.Lock()
 		pcm = p.defaults[p.rng.Intn(len(p.defaults))]
-		p.mu.Unlock()
 	}
 	if len(pcm) == 0 {
 		return
@@ -104,7 +189,14 @@ func (p *Player) Play(code uint16) {
 
 func (p *Player) Close() error {
 	if p.input != nil {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil
+		}
+		p.closed = true
 		close(p.queue)
+		p.mu.Unlock()
 		<-p.done
 		_ = p.input.Close()
 	}

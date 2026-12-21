@@ -248,6 +248,7 @@ func main() {
 	log.Printf("klick started (pack %s); watching Linux input devices", filepath.Base(assetDir))
 	active := make(map[string]bool)
 	var activeMu sync.Mutex
+	var workers sync.WaitGroup
 	for ctx.Err() == nil {
 		devices, err := input.Discover(*trackpads)
 		if err != nil {
@@ -261,8 +262,10 @@ func main() {
 			}
 			active[d.Path] = true
 			activeMu.Unlock()
+			workers.Add(1)
 			log.Printf("connected: %s (%s)", d.Name, d.Path)
 			go func(d input.Device) {
+				defer workers.Done()
 				if err := d.Listen(ctx, func(code uint16) { player.Play(code) }); err != nil && ctx.Err() == nil {
 					log.Printf("%s: %v", d.Path, err)
 				}
@@ -271,9 +274,13 @@ func main() {
 				activeMu.Unlock()
 			}(d)
 		}
-		time.Sleep(3 * time.Second)
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+		}
 		// Device workers exit when their file descriptor closes; rescanning handles hotplug.
 	}
+	workers.Wait()
 	fmt.Println("klick stopped")
 }
 
