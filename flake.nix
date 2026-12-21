@@ -41,5 +41,13 @@
       nixosModules.default = { pkgs, ... }: {
         environment.systemPackages = [ self.packages.${pkgs.system}.default ];
       };
+      homeModules.default = { config, lib, pkgs, ... }:
+        let enabled = config.programs.klick.enable;
+        in {
+          options.programs.klick.enable = lib.mkEnableOption "klick keyboard sounds";
+          config = lib.mkIf enabled {
+            home.packages = [ self.packages.${pkgs.system}.default ];
+          };
+        };
     };
 }
