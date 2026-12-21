@@ -1,0 +1,58 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+)
+
+type Pack struct {
+	Defaults []string          `json:"defaults"`
+	Mappings map[uint16]string `json:"-"`
+}
+
+// settings are optional user-wide defaults stored outside individual packs.
+type Settings struct {
+	ActivePack      string `json:"active_pack"`
+	EnableTrackpads bool   `json:"enable_trackpads"`
+}
+
+func LoadSettings(path string) (Settings, error) {
+	var settings Settings
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return settings, nil
+	}
+	if err != nil {
+		return settings, fmt.Errorf("read settings: %w", err)
+	}
+	if err := json.Unmarshal(b, &settings); err != nil {
+		return settings, fmt.Errorf("parse settings: %w", err)
+	}
+	return settings, nil
+}
+
+func Load(dir string) (*Pack, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return nil, fmt.Errorf("read sound pack config: %w", err)
+	}
+	var raw struct {
+		Defaults []string          `json:"defaults"`
+		Mappings map[string]string `json:"mappings"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, fmt.Errorf("parse sound pack config: %w", err)
+	}
+	p := &Pack{Defaults: raw.Defaults, Mappings: make(map[uint16]string)}
+	for k, v := range raw.Mappings {
+		n, err := strconv.ParseUint(k, 10, 16)
+		if err != nil {
+			return nil, fmt.Errorf("invalid keycode %q", k)
+		}
+		p.Mappings[uint16(n)] = v
+	}
+	return p, nil
+}

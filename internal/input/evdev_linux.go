@@ -1,0 +1,90 @@
+// package input reads linux evdev event devices, independent of compositor.
+package input
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+type Device struct{ Path, Name string }
+
+func Discover(trackpads bool) ([]Device, error) {
+	paths, err := filepath.Glob("/dev/input/event*")
+	if err != nil {
+		return nil, err
+	}
+	var out []Device
+	for _, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		name := strings.TrimSpace(readName(f))
+		_ = f.Close()
+		if name == "" {
+			continue
+		}
+		low := strings.ToLower(name)
+		if !trackpads && (strings.Contains(low, "touchpad") || strings.Contains(low, "trackpad")) {
+			continue
+		}
+		out = append(out, Device{Path: path, Name: name})
+	}
+	return out, nil
+}
+
+func readName(f *os.File) string {
+	// evioCGName uses _IOC_READ | (length << 16) | ('E' << 8) | 0x06.
+	buf := make([]byte, 256)
+	request := uintptr(0x80004506 | (len(buf) << 16))
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), request, uintptr(unsafe.Pointer(&buf[0])))
+	if errno != 0 {
+		return ""
+	}
+	for i, b := range buf {
+		if b == 0 {
+			return string(buf[:i])
+		}
+	}
+	return string(buf)
+}
+
+func (d Device) Listen(ctx context.Context, key func(uint16)) error {
+	fd, err := syscall.Open(d.Path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), d.Path)
+	defer f.Close()
+	// linux input_event is 24 bytes on 64-bit systems (timeval + type/code/value).
+	buf := make([]byte, 24)
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		n, err := f.Read(buf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		if n != len(buf) {
+			return fmt.Errorf("short evdev event: %d bytes", n)
+		}
+		if binary.LittleEndian.Uint16(buf[16:18]) == 1 && binary.LittleEndian.Uint32(buf[20:24]) == 1 {
+			key(binary.LittleEndian.Uint16(buf[18:20]))
+		}
+	}
+}
