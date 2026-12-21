@@ -1,16 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -107,14 +108,15 @@ func main() {
 				log.Fatal(err)
 			}
 		}
-		pid := findKlickProcess()
-		if pid > 0 {
-			_ = syscall.Kill(pid, syscall.SIGTERM)
+		if err := sendControl("stop"); err == nil {
 			if *toggle {
 				return
 			}
-			for i := 0; i < 30 && syscall.Kill(pid, 0) == nil; i++ {
-				time.Sleep(100 * time.Millisecond)
+			for i := 0; i < 50; i++ {
+				if sendControl("ping") != nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
 			}
 		}
 		exe, err := os.Executable()
@@ -128,6 +130,12 @@ func main() {
 		}
 		return
 	}
+	control, err := net.Listen("unix", controlSocket())
+	if err != nil {
+		log.Printf("klick is already running")
+		return
+	}
+	defer control.Close()
 	name := strings.TrimSpace(*pack)
 	if name == "" {
 		name = settings.ActivePack
@@ -167,6 +175,22 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		for {
+			conn, err := control.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				command, _ := bufio.NewReader(c).ReadString('\n')
+				if strings.TrimSpace(command) == "stop" {
+					_ = control.Close()
+					stop()
+				}
+			}(conn)
+		}
+	}()
 	log.Printf("klick started (pack %s); watching Linux input devices", filepath.Base(assetDir))
 	active := make(map[string]bool)
 	var activeMu sync.Mutex
@@ -199,23 +223,14 @@ func main() {
 	fmt.Println("klick stopped")
 }
 
-func findKlickProcess() int {
-	entries, err := os.ReadDir("/proc")
+func controlSocket() string { return "@klick-" + fmt.Sprint(os.Getuid()) }
+
+func sendControl(command string) error {
+	conn, err := net.DialTimeout("unix", controlSocket(), 100*time.Millisecond)
 	if err != nil {
-		return 0
+		return err
 	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid == os.Getpid() {
-			continue
-		}
-		name, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
-		if err == nil && strings.TrimSpace(string(name)) == "klick" {
-			return pid
-		}
-	}
-	return 0
+	defer conn.Close()
+	_, err = fmt.Fprintln(conn, command)
+	return err
 }
