@@ -43,7 +43,8 @@ func main() {
 		fmt.Fprintln(out, "\nExamples:")
 		fmt.Fprintln(out, "  klick")
 		fmt.Fprintln(out, "  klick --pack animal_crossing_nl")
-		fmt.Fprintln(out, "  klick --config ~/nyxcraft/config/wayclick")
+		fmt.Fprintln(out, "  klick --toggle")
+		fmt.Fprintln(out, "  klick --config ~/.config/klick")
 		fmt.Fprintln(out, "\nAudio requires pw-play or paplay. Input access requires permission to read /dev/input.")
 	}
 	flag.Parse()
@@ -54,21 +55,36 @@ func main() {
 	pidFile := filepath.Join(*configDir, "klick.pid")
 	if *toggle || *pack != "" {
 		if *pack != "" {
-			if *pack == "." || *pack == ".." || strings.ContainsAny(*pack, `/\\`) { log.Fatalf("invalid pack name %q", *pack) }
-			if err := os.MkdirAll(*configDir, 0o755); err != nil { log.Fatal(err) }
-			if err := os.WriteFile(filepath.Join(*configDir, ".active_pack"), []byte(*pack), 0o644); err != nil { log.Fatal(err) }
+			if *pack == "." || *pack == ".." || strings.ContainsAny(*pack, `/\\`) {
+				log.Fatalf("invalid pack name %q", *pack)
+			}
+			if err := os.MkdirAll(*configDir, 0o755); err != nil {
+				log.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(*configDir, ".active_pack"), []byte(*pack), 0o644); err != nil {
+				log.Fatal(err)
+			}
 		}
 		if b, err := os.ReadFile(pidFile); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && syscall.Kill(pid, 0) == nil {
 				_ = syscall.Kill(pid, syscall.SIGTERM)
-				if *toggle { return }
-				for i := 0; i < 30 && syscall.Kill(pid, 0) == nil; i++ { time.Sleep(100*time.Millisecond) }
+				if *toggle {
+					return
+				}
+				for i := 0; i < 30 && syscall.Kill(pid, 0) == nil; i++ {
+					time.Sleep(100 * time.Millisecond)
+				}
 			}
 		}
-		exe, err := os.Executable(); if err != nil { log.Fatal(err) }
+		exe, err := os.Executable()
+		if err != nil {
+			log.Fatal(err)
+		}
 		cmd := exec.Command(exe, "--config", *configDir)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err := cmd.Start(); err != nil { log.Fatal(err) }
+		if err := cmd.Start(); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	_ = os.MkdirAll(*configDir, 0o755)
