@@ -34,10 +34,12 @@ func main() {
 	toggle := flag.Bool("toggle", false, "toggle the background listener")
 	showPack := flag.Bool("show-pack", false, "print the selected sound pack")
 	listPacks := flag.Bool("list-packs", false, "print available sound packs")
+	status := flag.Bool("status", false, "show listener and selected pack status")
+	checkConfig := flag.Bool("check-config", false, "validate the selected sound pack and audio tools")
 	trackpads := flag.Bool("trackpads", false, "include touchpad and trackpad devices")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintln(out, "klick - keyboard sound effects for Linux desktops\n")
+		fmt.Fprint(out, "klick - keyboard sound effects for Linux desktops\n\n")
 		fmt.Fprintln(out, "Usage:\n  klick [options]\n\nOptions:")
 		flag.PrintDefaults()
 		fmt.Fprintln(out, "\nConfiguration:")
@@ -49,7 +51,7 @@ func main() {
 		fmt.Fprintln(out, "  klick --pack animal_crossing_nl")
 		fmt.Fprintln(out, "  klick --toggle")
 		fmt.Fprintln(out, "  klick --config ~/.config/klick")
-		fmt.Fprintln(out, "\nAudio requires pw-play or paplay. Input access requires permission to read /dev/input.")
+		fmt.Fprintln(out, "\nAudio uses a persistent PipeWire stream and ffmpeg to load sounds. Input access requires permission to read /dev/input.")
 	}
 	flag.Parse()
 
@@ -96,6 +98,54 @@ func main() {
 			name = "default"
 		}
 		fmt.Println(name)
+		return
+	}
+	if *status {
+		if sendControl("ping") == nil {
+			fmt.Printf("listener: running\npack: %s\n", selectedPack(settings.ActivePack))
+			return
+		}
+		fmt.Printf("listener: stopped\npack: %s\n", selectedPack(settings.ActivePack))
+		return
+	}
+	if *checkConfig {
+		root := os.Getenv("KLICK_DATA_DIR")
+		if root == "" {
+			root = filepath.Join("assets", "soundpacks")
+		}
+		name := selectedPack(settings.ActivePack)
+		dir := filepath.Join(root, name)
+		if userDir := filepath.Join(*configDir, "soundpacks", name); fileExists(filepath.Join(userDir, "config.json")) {
+			dir = userDir
+		}
+		pack, err := config.Load(dir)
+		if err != nil {
+			log.Fatal(err)
+		}
+		problems := 0
+		seen := map[string]bool{}
+		for _, file := range pack.Defaults {
+			seen[file] = true
+		}
+		for _, file := range pack.Mappings {
+			seen[file] = true
+		}
+		for file := range seen {
+			if !fileExists(filepath.Join(dir, file)) {
+				fmt.Printf("missing sound: %s\n", file)
+				problems++
+			}
+		}
+		for _, tool := range []string{"ffmpeg", "pw-cat"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				fmt.Printf("missing required command: %s\n", tool)
+				problems++
+			}
+		}
+		if problems > 0 {
+			os.Exit(1)
+		}
+		fmt.Printf("configuration ok: pack %s (%d sound files)\n", name, len(seen))
 		return
 	}
 	if *toggle || *pack != "" {
@@ -184,7 +234,11 @@ func main() {
 			go func(c net.Conn) {
 				defer c.Close()
 				command, _ := bufio.NewReader(c).ReadString('\n')
-				if strings.TrimSpace(command) == "stop" {
+				switch strings.TrimSpace(command) {
+				case "ping":
+					_, _ = fmt.Fprintln(c, "running")
+				case "stop":
+					_, _ = fmt.Fprintln(c, "stopping")
 					_ = control.Close()
 					stop()
 				}
@@ -232,5 +286,16 @@ func sendControl(command string) error {
 	}
 	defer conn.Close()
 	_, err = fmt.Fprintln(conn, command)
+	if err == nil && command == "ping" {
+		_, err = bufio.NewReader(conn).ReadString('\n')
+	}
 	return err
 }
+
+func selectedPack(name string) string {
+	if name == "" {
+		return "default"
+	}
+	return name
+}
+func fileExists(path string) bool { info, err := os.Stat(path); return err == nil && !info.IsDir() }

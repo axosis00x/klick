@@ -34,9 +34,19 @@ same name. `settings.json` stores `active_pack` and `enable_trackpads`.
 `-config DIR` changes the user config directory and `-trackpads` enables
 touchpad devices.
 
-Audio playback uses `pw-play` (PipeWire) with `paplay` as a fallback (PulseAudio
-compatibility). Keep one of those tools installed. Run as your normal user,
-never as root.
+Audio uses one persistent PipeWire stream (`pw-cat`) and `ffmpeg` to decode the
+sound pack before playback. The stream appears as `klick` in volume mixers such
+as `pavucontrol`. Run as your normal user, never as root.
+
+Use `klick --status` to check the listener and selected pack, and
+`klick --check-config` to verify the selected pack's files and required audio
+commands. To let a user read input devices on NixOS, add the account to the
+`input` group and log out and back in. A device-specific udev rule can be used
+instead when broad input-group access is not desired.
+
+The hotkey can be pressed repeatedly without creating more listeners: Klick
+uses a per-user abstract Unix socket for single-instance control and does not
+write a PID file.
 
 ## Layout
 

@@ -27,8 +27,9 @@ func Discover(trackpads bool) ([]Device, error) {
 			continue
 		}
 		name := strings.TrimSpace(readName(f))
+		keyCapable := hasKeyEvents(f)
 		_ = f.Close()
-		if name == "" {
+		if name == "" || !keyCapable {
 			continue
 		}
 		low := strings.ToLower(name)
@@ -38,6 +39,21 @@ func Discover(trackpads bool) ([]Device, error) {
 		out = append(out, Device{Path: path, Name: name})
 	}
 	return out, nil
+}
+
+func hasKeyEvents(f *os.File) bool {
+	bits := make([]byte, 96)
+	request := uintptr(0x80004520 | (len(bits) << 16))
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), request, uintptr(unsafe.Pointer(&bits[0])))
+	if errno != 0 {
+		return false
+	}
+	for _, b := range bits {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func readName(f *os.File) string {

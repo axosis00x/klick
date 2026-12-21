@@ -22,7 +22,7 @@
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postFixup = ''
             wrapProgram $out/bin/klick \
-              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire pkgs.pulseaudio ]} \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire pkgs.ffmpeg ]} \
               --set KLICK_DATA_DIR $out/share/klick/soundpacks
           '';
           meta = with pkgs.lib; {
