@@ -19,6 +19,21 @@ type Settings struct {
 	EnableTrackpads bool   `json:"enable_trackpads"`
 }
 
+func SaveSettings(path string, settings Settings) error {
+	b, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func LoadSettings(path string) (Settings, error) {
 	var settings Settings
 	b, err := os.ReadFile(path)

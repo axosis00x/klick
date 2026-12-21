@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,8 +29,10 @@ func main() {
 	}
 	defaultConfig := filepath.Join(configHome, "klick")
 	configDir := flag.String("config", defaultConfig, "klick config directory")
-	pack := flag.String("pack", "", "sound pack name (defaults to .active_pack or default)")
+	pack := flag.String("pack", "", "select a sound pack and restart the listener")
 	toggle := flag.Bool("toggle", false, "toggle the background listener")
+	showPack := flag.Bool("show-pack", false, "print the selected sound pack")
+	listPacks := flag.Bool("list-packs", false, "print available sound packs")
 	trackpads := flag.Bool("trackpads", false, "include touchpad and trackpad devices")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
@@ -38,7 +41,7 @@ func main() {
 		flag.PrintDefaults()
 		fmt.Fprintln(out, "\nConfiguration:")
 		fmt.Fprintln(out, "  settings.json                         Optional preferences in the config directory")
-		fmt.Fprintln(out, "  .active_pack                          Selected pack when --pack is omitted")
+		fmt.Fprintln(out, "  active_pack and enable_trackpads in settings.json")
 		fmt.Fprintln(out, "  soundpacks/<name>/config.json + WAVs  Sound pack files")
 		fmt.Fprintln(out, "\nExamples:")
 		fmt.Fprintln(out, "  klick")
@@ -52,28 +55,66 @@ func main() {
 	if os.Geteuid() == 0 {
 		log.Fatal("do not run klick as root")
 	}
-	pidFile := filepath.Join(*configDir, "klick.pid")
+	settingsPath := filepath.Join(*configDir, "settings.json")
+	settings, err := config.LoadSettings(settingsPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := os.Stat(settingsPath); os.IsNotExist(err) {
+		if err := config.SaveSettings(settingsPath, settings); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if *listPacks {
+		root := os.Getenv("KLICK_DATA_DIR")
+		if root == "" {
+			root = filepath.Join("assets", "soundpacks")
+		}
+		names := map[string]bool{"default": true}
+		for _, dir := range []string{root, filepath.Join(*configDir, "soundpacks")} {
+			entries, _ := os.ReadDir(dir)
+			for _, entry := range entries {
+				if entry.IsDir() {
+					if _, err := os.Stat(filepath.Join(dir, entry.Name(), "config.json")); err == nil {
+						names[entry.Name()] = true
+					}
+				}
+			}
+		}
+		var ordered []string
+		for name := range names {
+			ordered = append(ordered, name)
+		}
+		sort.Strings(ordered)
+		fmt.Println(strings.Join(ordered, "\n"))
+		return
+	}
+	if *showPack {
+		name := settings.ActivePack
+		if name == "" {
+			name = "default"
+		}
+		fmt.Println(name)
+		return
+	}
 	if *toggle || *pack != "" {
 		if *pack != "" {
 			if *pack == "." || *pack == ".." || strings.ContainsAny(*pack, `/\\`) {
 				log.Fatalf("invalid pack name %q", *pack)
 			}
-			if err := os.MkdirAll(*configDir, 0o755); err != nil {
-				log.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(*configDir, ".active_pack"), []byte(*pack), 0o644); err != nil {
+			settings.ActivePack = *pack
+			if err := config.SaveSettings(settingsPath, settings); err != nil {
 				log.Fatal(err)
 			}
 		}
-		if b, err := os.ReadFile(pidFile); err == nil {
-			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && syscall.Kill(pid, 0) == nil {
-				_ = syscall.Kill(pid, syscall.SIGTERM)
-				if *toggle {
-					return
-				}
-				for i := 0; i < 30 && syscall.Kill(pid, 0) == nil; i++ {
-					time.Sleep(100 * time.Millisecond)
-				}
+		pid := findKlickProcess()
+		if pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			if *toggle {
+				return
+			}
+			for i := 0; i < 30 && syscall.Kill(pid, 0) == nil; i++ {
+				time.Sleep(100 * time.Millisecond)
 			}
 		}
 		exe, err := os.Executable()
@@ -87,20 +128,9 @@ func main() {
 		}
 		return
 	}
-	_ = os.MkdirAll(*configDir, 0o755)
-	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o644)
-	defer os.Remove(pidFile)
-	settings, err := config.LoadSettings(filepath.Join(*configDir, "settings.json"))
-	if err != nil {
-		log.Fatal(err)
-	}
 	name := strings.TrimSpace(*pack)
 	if name == "" {
 		name = settings.ActivePack
-	}
-	if name == "" {
-		b, _ := os.ReadFile(filepath.Join(*configDir, ".active_pack"))
-		name = strings.TrimSpace(string(b))
 	}
 	if !*trackpads {
 		*trackpads = settings.EnableTrackpads
@@ -167,4 +197,25 @@ func main() {
 		// Device workers exit when their file descriptor closes; rescanning handles hotplug.
 	}
 	fmt.Println("klick stopped")
+}
+
+func findKlickProcess() int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		name, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
+		if err == nil && strings.TrimSpace(string(name)) == "klick" {
+			return pid
+		}
+	}
+	return 0
 }

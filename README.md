@@ -29,7 +29,8 @@ preferences:
 
 Each bundled sound pack contains its `config.json` and audio files. Put custom
 packs in `~/.config/klick/soundpacks/`; they override bundled packs with the
-same name. `.active_pack` selects a pack; `-pack NAME` overrides it.
+same name. `settings.json` stores `active_pack` and `enable_trackpads`.
+`klick --pack NAME` changes the selected pack and restarts the listener.
 `-config DIR` changes the user config directory and `-trackpads` enables
 touchpad devices.
 
