@@ -11,7 +11,7 @@
         let pkgs = import nixpkgs { inherit system; };
         in pkgs.buildGoModule {
           pname = "klick";
-          version = "0.1.0";
+          version = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./version);
           src = ./.;
           vendorHash = null;
           subPackages = [ "cmd/klick" ];
@@ -27,7 +27,7 @@
           '';
           meta = with pkgs.lib; {
             description = "Keyboard sound effects for Linux desktops";
-            homepage = "https://github.com/";
+            homepage = "https://github.com/axosis00x/klick";
             license = licenses.mit;
             platforms = platforms.linux;
             mainProgram = "klick";

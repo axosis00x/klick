@@ -16,8 +16,7 @@ go build -o klick ./cmd/klick
 On NixOS, add this repository as a flake input and install `inputs.klick.packages.${pkgs.system}.default`, or import `inputs.klick.nixosModules.default` to add it to `environment.systemPackages`. The installed command is `klick`.
 
 Sound packs are shipped with klick under `assets/soundpacks` in this repository
-and under `$out/share/klick/soundpacks` in the Nix package. They no longer need
-to come from the WayClick config tree. The default user config directory is
+and under `$out/share/klick/soundpacks` in the Nix package. The default user config directory is
 `${XDG_CONFIG_HOME:-~/.config}/klick`. Create `settings.json` there to keep
 preferences:
 
@@ -30,10 +29,9 @@ preferences:
 
 Each bundled sound pack contains its `config.json` and audio files. Put custom
 packs in `~/.config/klick/soundpacks/`; they override bundled packs with the
-same name. `.active_pack` selects a pack; `-pack NAME` overrides it. The
-existing Quickshell selector's `.config/wayclick/.active_pack` is still read
-when no klick selection is set. `-config DIR` changes the user config directory
-and `-trackpads` enables touchpad devices.
+same name. `.active_pack` selects a pack; `-pack NAME` overrides it.
+`-config DIR` changes the user config directory and `-trackpads` enables
+touchpad devices.
 
 Audio playback uses `pw-play` (PipeWire) with `paplay` as a fallback (PulseAudio
 compatibility). Keep one of those tools installed. Run as your normal user,
