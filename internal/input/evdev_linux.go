@@ -43,7 +43,7 @@ func Discover(trackpads bool) ([]Device, error) {
 
 func hasKeyEvents(f *os.File) bool {
 	bits := make([]byte, 96)
-	request := uintptr(0x80004520 | (len(bits) << 16))
+	request := uintptr(0x80004521 | (len(bits) << 16))
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), request, uintptr(unsafe.Pointer(&bits[0])))
 	if errno != 0 {
 		return false
