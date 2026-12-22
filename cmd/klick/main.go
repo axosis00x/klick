@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -179,8 +180,8 @@ func main() {
 			log.Fatal(err)
 		}
 		_ = devNull.Close()
-		for i := 0; i < 100; i++ {
-			if _, err := sendControl("ping"); err == nil {
+		for i := 0; i < 300; i++ {
+			if response, err := sendControl("ping"); err == nil && response == "running" {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -195,6 +196,7 @@ func main() {
 	defer control.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var ready atomic.Bool
 	go func() {
 		for {
 			conn, err := control.Accept()
@@ -206,7 +208,11 @@ func main() {
 				command, _ := bufio.NewReader(c).ReadString('\n')
 				switch strings.TrimSpace(command) {
 				case "ping":
-					_, _ = fmt.Fprintln(c, "running")
+					if ready.Load() {
+						_, _ = fmt.Fprintln(c, "running")
+					} else {
+						_, _ = fmt.Fprintln(c, "starting")
+					}
 				case "stop":
 					_, _ = fmt.Fprintln(c, "stopping")
 					stop()
@@ -250,6 +256,11 @@ func main() {
 		log.Fatal(err)
 	}
 	defer player.Close()
+	if ctx.Err() != nil {
+		_ = player.Close()
+		return
+	}
+	ready.Store(true)
 	log.Printf("klick started (pack %s); watching Linux input devices", filepath.Base(assetDir))
 	active := make(map[string]bool)
 	var activeMu sync.Mutex
