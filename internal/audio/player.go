@@ -37,32 +37,67 @@ type Player struct {
 
 func New(pack *config.Pack, dir string) (*Player, error) {
 	p := &Player{sounds: make(map[uint16][]byte), rng: rand.New(rand.NewSource(1)), queue: make(chan []byte, 32), done: make(chan struct{}), stop: make(chan struct{})}
-	cache := make(map[string][]byte)
-	decode := func(name string) ([]byte, error) {
-		if pcm, ok := cache[name]; ok {
-			return pcm, nil
+	names := make(map[string]bool)
+	for _, name := range pack.Defaults {
+		names[name] = true
+	}
+	for _, name := range pack.Mappings {
+		names[name] = true
+	}
+	type result struct {
+		name string
+		pcm  []byte
+		err  error
+	}
+	jobs := make(chan string)
+	results := make(chan result, len(names))
+	workers := 8
+	if len(names) < workers {
+		workers = len(names)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				path := filepath.Join(dir, name)
+				cmd := exec.Command("ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-acodec", "pcm_s16le", "-ar", sampleRate, "-ac", "2", "pipe:1")
+				pcm, err := cmd.Output()
+				if err != nil {
+					results <- result{name: name, err: fmt.Errorf("decode %s: %w", name, err)}
+					continue
+				}
+				results <- result{name: name, pcm: pcm}
+			}
+		}()
+	}
+	go func() {
+		for name := range names {
+			jobs <- name
 		}
-		path := filepath.Join(dir, name)
-		cmd := exec.Command("ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-acodec", "pcm_s16le", "-ar", sampleRate, "-ac", "2", "pipe:1")
-		pcm, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("decode %s: %w", name, err)
+		close(jobs)
+		wg.Wait()
+		close(results)
+	}()
+	cache := make(map[string][]byte, len(names))
+	for item := range results {
+		if item.err != nil {
+			log.Printf("sound %q skipped: %v", item.name, item.err)
+		} else {
+			cache[item.name] = item.pcm
 		}
-		cache[name] = pcm
-		return pcm, nil
 	}
 	for _, name := range pack.Defaults {
-		pcm, err := decode(name)
-		if err != nil {
-			log.Printf("sound %q skipped: %v", name, err)
+		pcm := cache[name]
+		if len(pcm) == 0 {
 			continue
 		}
 		p.defaults = append(p.defaults, pcm)
 	}
 	for code, name := range pack.Mappings {
-		pcm, err := decode(name)
-		if err != nil {
-			log.Printf("sound %q skipped: %v", name, err)
+		pcm := cache[name]
+		if len(pcm) == 0 {
 			continue
 		}
 		p.sounds[code] = pcm

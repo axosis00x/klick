@@ -198,6 +198,27 @@ func main() {
 		return
 	}
 	defer control.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		for {
+			conn, err := control.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				command, _ := bufio.NewReader(c).ReadString('\n')
+				switch strings.TrimSpace(command) {
+				case "ping":
+					_, _ = fmt.Fprintln(c, "running")
+				case "stop":
+					_, _ = fmt.Fprintln(c, "stopping")
+					stop()
+				}
+			}(conn)
+		}
+	}()
 	name := strings.TrimSpace(*pack)
 	if name == "" {
 		name = settings.ActivePack
@@ -234,28 +255,6 @@ func main() {
 		log.Fatal(err)
 	}
 	defer player.Close()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		for {
-			conn, err := control.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				command, _ := bufio.NewReader(c).ReadString('\n')
-				switch strings.TrimSpace(command) {
-				case "ping":
-					_, _ = fmt.Fprintln(c, "running")
-				case "stop":
-					_, _ = fmt.Fprintln(c, "stopping")
-					stop()
-				}
-			}(conn)
-		}
-	}()
 	log.Printf("klick started (pack %s); watching Linux input devices", filepath.Base(assetDir))
 	active := make(map[string]bool)
 	var activeMu sync.Mutex
