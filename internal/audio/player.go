@@ -194,6 +194,11 @@ func (p *Player) mix() {
 				binary.LittleEndian.PutUint16(frame[i*2:i*2+2], uint16(int16(sample)))
 			}
 			if _, err := p.input.Write(frame); err != nil {
+				select {
+				case <-p.stop:
+					return
+				default:
+				}
 				log.Printf("PipeWire stream write failed: %v", err)
 				return
 			}
@@ -236,13 +241,13 @@ func (p *Player) Close() error {
 		p.closed = true
 		close(p.stop)
 		p.mu.Unlock()
+		if p.command != nil && p.command.Process != nil {
+			_ = p.command.Process.Kill()
+		}
 		<-p.done
 		_ = p.input.Close()
 	}
 	if p.command != nil {
-		if p.command.Process != nil {
-			_ = p.command.Process.Kill()
-		}
 		err := p.command.Wait()
 		if n := p.dropped.Load(); n > 0 {
 			log.Printf("dropped %d sounds because the playback queue was full", n)
