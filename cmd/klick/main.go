@@ -103,11 +103,11 @@ func main() {
 		return
 	}
 	if *status {
-		if _, err := sendControl("ping", *configDir); err == nil {
-			fmt.Printf("listener: running\npack: %s\n", selectedPack(settings.ActivePack))
-			return
+		state, err := sendControl("ping", *configDir)
+		if err != nil {
+			state = "stopped"
 		}
-		fmt.Printf("listener: stopped\npack: %s\n", selectedPack(settings.ActivePack))
+		fmt.Printf("listener: %s\npack: %s\n", state, selectedPack(settings.ActivePack))
 		return
 	}
 	if *checkConfig {
@@ -160,29 +160,21 @@ func main() {
 				log.Fatal(err)
 			}
 		}
-		if response, err := sendControl("stop", *configDir); err == nil {
-			waitForListenerStop(*configDir)
-			if *toggle && response == "stopping" {
+		if *toggle {
+			state, err := sendControl("ping", *configDir)
+			if err == nil && state != "stopping" {
+				_, _ = sendControl("stop", *configDir)
 				return
 			}
+			if err == nil {
+				waitForListenerStop(*configDir)
+			}
+		} else if _, err := sendControl("stop", *configDir); err == nil {
+			waitForListenerStop(*configDir)
 		}
-		exe, err := os.Executable()
-		if err != nil {
-			log.Fatal(err)
-		}
-		cmd := exec.Command(exe, "--config", *configDir)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
-		if err != nil {
-			log.Fatal(err)
-		}
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = devNull, devNull, devNull
-		if err := cmd.Start(); err != nil {
-			log.Fatal(err)
-		}
-		_ = devNull.Close()
+		launchListener(*configDir)
 		for i := 0; i < 3000; i++ {
-			if response, err := sendControl("ping", *configDir); err == nil && response == "running" {
+			if response, err := sendControl("ping", *configDir); err == nil && (response == "running" || (*toggle && response == "starting")) {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -212,7 +204,9 @@ func main() {
 				command, _ := bufio.NewReader(c).ReadString('\n')
 				switch strings.TrimSpace(command) {
 				case "ping":
-					if ready.Load() {
+					if ctx.Err() != nil {
+						_, _ = fmt.Fprintln(c, "stopping")
+					} else if ready.Load() {
 						_, _ = fmt.Fprintln(c, "running")
 					} else {
 						_, _ = fmt.Fprintln(c, "starting")
@@ -331,6 +325,24 @@ func sendControl(command, configDir string) (string, error) {
 		return strings.TrimSpace(response), err
 	}
 	return "", nil
+}
+
+func launchListener(configDir string) {
+	exe, err := os.Executable()
+	if err != nil {
+		log.Fatal(err)
+	}
+	cmd := exec.Command(exe, "--config", configDir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = devNull, devNull, devNull
+	if err := cmd.Start(); err != nil {
+		log.Fatal(err)
+	}
+	_ = devNull.Close()
 }
 
 func waitForListenerStop(configDir string) {
