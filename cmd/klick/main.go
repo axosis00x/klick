@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"log"
@@ -102,7 +103,7 @@ func main() {
 		return
 	}
 	if *status {
-		if _, err := sendControl("ping"); err == nil {
+		if _, err := sendControl("ping", *configDir); err == nil {
 			fmt.Printf("listener: running\npack: %s\n", selectedPack(settings.ActivePack))
 			return
 		}
@@ -159,8 +160,8 @@ func main() {
 				log.Fatal(err)
 			}
 		}
-		if response, err := sendControl("stop"); err == nil {
-			waitForListenerStop()
+		if response, err := sendControl("stop", *configDir); err == nil {
+			waitForListenerStop(*configDir)
 			if *toggle && response == "stopping" {
 				return
 			}
@@ -180,18 +181,21 @@ func main() {
 			log.Fatal(err)
 		}
 		_ = devNull.Close()
-		for i := 0; i < 300; i++ {
-			if response, err := sendControl("ping"); err == nil && response == "running" {
+		for i := 0; i < 3000; i++ {
+			if response, err := sendControl("ping", *configDir); err == nil && response == "running" {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		log.Fatal("klick listener failed to start; run `klick` in a terminal to see the error")
 	}
-	control, err := net.Listen("unix", controlSocket())
+	control, err := net.Listen("unix", controlSocket(*configDir))
 	if err != nil {
-		log.Printf("klick is already running")
-		return
+		if strings.Contains(strings.ToLower(err.Error()), "address already in use") {
+			log.Printf("klick is already running")
+			return
+		}
+		log.Fatalf("open klick control socket: %v", err)
 	}
 	defer control.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -302,10 +306,17 @@ func main() {
 	fmt.Println("klick stopped")
 }
 
-func controlSocket() string { return "@klick-" + fmt.Sprint(os.Getuid()) }
+func controlSocket(configDir string) string {
+	abs, err := filepath.Abs(configDir)
+	if err != nil {
+		abs = configDir
+	}
+	hash := sha256.Sum256([]byte(abs))
+	return "@klick-" + fmt.Sprint(os.Getuid()) + "-" + fmt.Sprintf("%x", hash[:8])
+}
 
-func sendControl(command string) (string, error) {
-	conn, err := net.DialTimeout("unix", controlSocket(), 100*time.Millisecond)
+func sendControl(command, configDir string) (string, error) {
+	conn, err := net.DialTimeout("unix", controlSocket(configDir), 100*time.Millisecond)
 	if err != nil {
 		return "", err
 	}
@@ -322,9 +333,9 @@ func sendControl(command string) (string, error) {
 	return "", nil
 }
 
-func waitForListenerStop() {
+func waitForListenerStop(configDir string) {
 	for {
-		if _, err := sendControl("ping"); err != nil {
+		if _, err := sendControl("ping", configDir); err != nil {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
