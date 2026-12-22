@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -78,21 +77,34 @@ func (d Device) Listen(ctx context.Context, key func(uint16)) error {
 	if err != nil {
 		return err
 	}
-	f := os.NewFile(uintptr(fd), d.Path)
-	defer f.Close()
+	defer syscall.Close(fd)
 	// linux input_event is 24 bytes on 64-bit systems (timeval + type/code/value).
 	buf := make([]byte, 24)
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		n, err := f.Read(buf)
+		poll := struct {
+			fd      int32
+			events  int16
+			revents int16
+		}{fd: int32(fd), events: 1}
+		_, _, errno := syscall.Syscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&poll)), 1, 10)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		if poll.revents == 0 {
+			continue
+		}
+		n, err := syscall.Read(fd, buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-				time.Sleep(10 * time.Millisecond)
 				continue
 			}
 			return err

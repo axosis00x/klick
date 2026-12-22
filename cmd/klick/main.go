@@ -160,6 +160,11 @@ func main() {
 		return
 	}
 	if *resume {
+		guard, err := net.Listen("unix", resumeSocket(*configDir))
+		if err != nil {
+			return
+		}
+		defer guard.Close()
 		waitForListenerStop(*configDir)
 		launchListener(*configDir, false)
 		return
@@ -346,7 +351,7 @@ func sendControl(command, configDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if command == "ping" || command == "stop" {
+	if command == "ping" || command == "stop" || command == "audio" {
 		response, err := bufio.NewReader(conn).ReadString('\n')
 		return strings.TrimSpace(response), err
 	}
@@ -376,6 +381,10 @@ func launchListener(configDir string, wait bool) {
 }
 
 func launchResume(configDir string) { launchListener(configDir, true) }
+
+func resumeSocket(configDir string) string {
+	return controlSocket(configDir) + "-resume"
+}
 
 func waitForListenerStop(configDir string) {
 	for {
