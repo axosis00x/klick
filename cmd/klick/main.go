@@ -36,6 +36,7 @@ func main() {
 	toggle := flag.Bool("toggle", false, "toggle the background listener")
 	showPack := flag.Bool("show-pack", false, "print the selected sound pack")
 	listPacks := flag.Bool("list-packs", false, "print available sound packs")
+	resume := flag.Bool("resume", false, "internal: start after the previous listener exits")
 	status := flag.Bool("status", false, "show listener and selected pack status")
 	checkConfig := flag.Bool("check-config", false, "validate the selected sound pack and audio tools")
 	trackpads := flag.Bool("trackpads", false, "include touchpad and trackpad devices")
@@ -150,6 +151,11 @@ func main() {
 		fmt.Printf("configuration ok: pack %s (%d sound files)\n", name, len(seen))
 		return
 	}
+	if *resume {
+		waitForListenerStop(*configDir)
+		launchListener(*configDir, false)
+		return
+	}
 	if *toggle || *pack != "" {
 		if *pack != "" {
 			if *pack == "." || *pack == ".." || strings.ContainsAny(*pack, `/\\`) {
@@ -166,13 +172,14 @@ func main() {
 				_, _ = sendControl("stop", *configDir)
 				return
 			}
-			if err == nil {
-				waitForListenerStop(*configDir)
+			if err == nil && state == "stopping" {
+				launchResume(*configDir)
+				return
 			}
 		} else if _, err := sendControl("stop", *configDir); err == nil {
 			waitForListenerStop(*configDir)
 		}
-		launchListener(*configDir)
+		launchListener(*configDir, false)
 		for i := 0; i < 3000; i++ {
 			if response, err := sendControl("ping", *configDir); err == nil && (response == "running" || (*toggle && response == "starting")) {
 				return
@@ -327,12 +334,16 @@ func sendControl(command, configDir string) (string, error) {
 	return "", nil
 }
 
-func launchListener(configDir string) {
+func launchListener(configDir string, wait bool) {
 	exe, err := os.Executable()
 	if err != nil {
 		log.Fatal(err)
 	}
-	cmd := exec.Command(exe, "--config", configDir)
+	args := []string{"--config", configDir}
+	if wait {
+		args = append(args, "--resume")
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
@@ -344,6 +355,8 @@ func launchListener(configDir string) {
 	}
 	_ = devNull.Close()
 }
+
+func launchResume(configDir string) { launchListener(configDir, true) }
 
 func waitForListenerStop(configDir string) {
 	for {
