@@ -48,12 +48,11 @@ func hasKeyEvents(f *os.File) bool {
 	if errno != 0 {
 		return false
 	}
-	for _, b := range bits {
-		if b != 0 {
-			return true
-		}
-	}
-	return false
+	return hasBit(bits, 30) && hasBit(bits, 44) && hasBit(bits, 57)
+}
+
+func hasBit(bits []byte, code int) bool {
+	return code/8 < len(bits) && bits[code/8]&(1<<uint(code%8)) != 0
 }
 
 func readName(f *os.File) string {

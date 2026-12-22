@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
@@ -111,7 +112,7 @@ func New(pack *config.Pack, dir string) (*Player, error) {
 		return nil, err
 	}
 	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start PipeWire playback stream: %w", err)
 	}
