@@ -30,12 +30,13 @@ type Player struct {
 	rng      *rand.Rand
 	queue    chan []byte
 	done     chan struct{}
+	stop     chan struct{}
 	dropped  atomic.Uint64
 	closed   bool
 }
 
 func New(pack *config.Pack, dir string) (*Player, error) {
-	p := &Player{sounds: make(map[uint16][]byte), rng: rand.New(rand.NewSource(1)), queue: make(chan []byte, 32), done: make(chan struct{})}
+	p := &Player{sounds: make(map[uint16][]byte), rng: rand.New(rand.NewSource(1)), queue: make(chan []byte, 32), done: make(chan struct{}), stop: make(chan struct{})}
 	cache := make(map[string][]byte)
 	decode := func(name string) ([]byte, error) {
 		if pcm, ok := cache[name]; ok {
@@ -163,6 +164,8 @@ func (p *Player) mix() {
 			if closed && len(voices) == 0 {
 				return
 			}
+		case <-p.stop:
+			return
 		}
 	}
 }
@@ -195,12 +198,15 @@ func (p *Player) Close() error {
 			return nil
 		}
 		p.closed = true
-		close(p.queue)
+		close(p.stop)
 		p.mu.Unlock()
 		<-p.done
 		_ = p.input.Close()
 	}
 	if p.command != nil {
+		if p.command.Process != nil {
+			_ = p.command.Process.Kill()
+		}
 		err := p.command.Wait()
 		if n := p.dropped.Load(); n > 0 {
 			log.Printf("dropped %d sounds because the playback queue was full", n)

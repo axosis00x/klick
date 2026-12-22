@@ -162,12 +162,6 @@ func main() {
 			if *toggle {
 				return
 			}
-			for i := 0; i < 50; i++ {
-				if sendControl("ping") != nil {
-					break
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
 		}
 		exe, err := os.Executable()
 		if err != nil {
@@ -225,6 +219,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	stopped := make(chan struct{})
 	go func() {
 		for {
 			conn, err := control.Accept()
@@ -238,9 +233,9 @@ func main() {
 				case "ping":
 					_, _ = fmt.Fprintln(c, "running")
 				case "stop":
-					_, _ = fmt.Fprintln(c, "stopping")
-					_ = control.Close()
 					stop()
+					<-stopped
+					_, _ = fmt.Fprintln(c, "stopped")
 				}
 			}(conn)
 		}
@@ -281,6 +276,9 @@ func main() {
 		// Device workers exit when their file descriptor closes; rescanning handles hotplug.
 	}
 	workers.Wait()
+	_ = player.Close()
+	_ = control.Close()
+	close(stopped)
 	fmt.Println("klick stopped")
 }
 
@@ -293,7 +291,7 @@ func sendControl(command string) error {
 	}
 	defer conn.Close()
 	_, err = fmt.Fprintln(conn, command)
-	if err == nil && command == "ping" {
+	if err == nil && (command == "ping" || command == "stop") {
 		_, err = bufio.NewReader(conn).ReadString('\n')
 	}
 	return err
