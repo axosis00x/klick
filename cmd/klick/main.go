@@ -108,7 +108,15 @@ func main() {
 		if err != nil {
 			state = "stopped"
 		}
-		fmt.Printf("listener: %s\npack: %s\n", state, selectedPack(settings.ActivePack))
+		audioState := "unavailable"
+		if state != "stopped" {
+			if result, err := sendControl("audio", *configDir); err == nil {
+				audioState = result
+			} else {
+				audioState = "starting"
+			}
+		}
+		fmt.Printf("listener: %s\naudio: %s\npack: %s\n", state, audioState, selectedPack(settings.ActivePack))
 		return
 	}
 	if *checkConfig {
@@ -200,6 +208,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var ready atomic.Bool
+	var playerRef atomic.Pointer[audio.Player]
 	go func() {
 		for {
 			conn, err := control.Accept()
@@ -217,6 +226,15 @@ func main() {
 						_, _ = fmt.Fprintln(c, "running")
 					} else {
 						_, _ = fmt.Fprintln(c, "starting")
+					}
+				case "audio":
+					player := playerRef.Load()
+					if player == nil {
+						_, _ = fmt.Fprintln(c, "starting")
+					} else if player.Available() {
+						_, _ = fmt.Fprintln(c, "available")
+					} else {
+						_, _ = fmt.Fprintln(c, "recovering")
 					}
 				case "stop":
 					_, _ = fmt.Fprintln(c, "stopping")
@@ -260,6 +278,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	playerRef.Store(player)
 	defer player.Close()
 	if ctx.Err() != nil {
 		_ = player.Close()

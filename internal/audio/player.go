@@ -2,7 +2,9 @@
 package audio
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,8 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"klick/internal/config"
@@ -20,26 +24,34 @@ import (
 const sampleRate = "48000"
 const frameSamples = 240 // five milliseconds at 48 kHz
 const frameBytes = frameSamples * 2 * 2
+const queueCapacity = 16
 
 // Player keeps one PipeWire playback stream open and pre-decodes pack sounds.
 type Player struct {
-	sounds   map[uint16][]byte
-	defaults [][]byte
-	input    io.WriteCloser
-	command  *exec.Cmd
-	mu       sync.Mutex
-	streamMu sync.RWMutex
-	rng      *rand.Rand
-	queue    chan []byte
-	done     chan struct{}
-	stop     chan struct{}
-	dropped  atomic.Uint64
-	streamUp atomic.Bool
-	closed   bool
+	sounds    map[uint16][]byte
+	defaults  [][]byte
+	input     io.WriteCloser
+	command   *exec.Cmd
+	mu        sync.Mutex
+	streamMu  sync.RWMutex
+	rng       *rand.Rand
+	queue     chan []byte
+	done      chan struct{}
+	stop      chan struct{}
+	closeDone chan struct{}
+	dropped   atomic.Uint64
+	streamUp  atomic.Bool
+	closed    bool
+	closeErr  error
 }
 
 func New(pack *config.Pack, dir string) (*Player, error) {
-	p := &Player{sounds: make(map[uint16][]byte), rng: rand.New(rand.NewSource(1)), queue: make(chan []byte, 32), done: make(chan struct{}), stop: make(chan struct{})}
+	p := &Player{sounds: make(map[uint16][]byte), rng: rand.New(rand.NewSource(1)), queue: make(chan []byte, queueCapacity), done: make(chan struct{}), stop: make(chan struct{}), closeDone: make(chan struct{})}
+	cacheRoot, cacheErr := os.UserCacheDir()
+	if cacheErr == nil {
+		cacheRoot = filepath.Join(cacheRoot, "klick", "audio")
+		cacheErr = os.MkdirAll(cacheRoot, 0o700)
+	}
 	names := make(map[string]bool)
 	for _, name := range pack.Defaults {
 		names[name] = true
@@ -65,11 +77,28 @@ func New(pack *config.Pack, dir string) (*Player, error) {
 			defer wg.Done()
 			for name := range jobs {
 				path := filepath.Join(dir, name)
+				var cachePath string
+				if cacheErr == nil {
+					if info, err := os.Stat(path); err == nil {
+						key := fmt.Sprintf("%s:%d:%d", path, info.ModTime().UnixNano(), info.Size())
+						cachePath = filepath.Join(cacheRoot, fmt.Sprintf("%x.pcm", sha256.Sum256([]byte(key))))
+						if pcm, err := os.ReadFile(cachePath); err == nil && len(pcm) > 0 {
+							results <- result{name: name, pcm: pcm}
+							continue
+						}
+					}
+				}
 				cmd := exec.Command("ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-acodec", "pcm_s16le", "-ar", sampleRate, "-ac", "2", "pipe:1")
 				pcm, err := cmd.Output()
 				if err != nil {
 					results <- result{name: name, err: fmt.Errorf("decode %s: %w", name, err)}
 					continue
+				}
+				if cachePath != "" && len(pcm) > 0 {
+					tmp := cachePath + ".tmp-" + strconv.Itoa(os.Getpid())
+					if os.WriteFile(tmp, pcm, 0o600) == nil {
+						_ = os.Rename(tmp, cachePath)
+					}
 				}
 				results <- result{name: name, pcm: pcm}
 			}
@@ -116,7 +145,7 @@ func New(pack *config.Pack, dir string) (*Player, error) {
 }
 
 func (p *Player) startStream() error {
-	cmd := exec.Command("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", sampleRate, "--channels", "2", "--latency", "10ms", "--properties", "application.name=klick,application.process.binary=klick,media.name=klick keyboard sounds,media.role=Game", "-")
+	cmd := exec.Command("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", sampleRate, "--channels", "2", "--latency", "5ms", "--properties", "application.name=klick,application.process.binary=klick,media.name=klick keyboard sounds,media.role=Game", "-")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -140,6 +169,11 @@ func (p *Player) restartStream() error {
 	}
 	p.streamMu.Lock()
 	defer p.streamMu.Unlock()
+	select {
+	case <-p.stop:
+		return fmt.Errorf("playback stopped")
+	default:
+	}
 	oldInput, oldCmd := p.input, p.command
 	if oldCmd != nil && oldCmd.Process != nil {
 		_ = oldCmd.Process.Kill()
@@ -149,7 +183,7 @@ func (p *Player) restartStream() error {
 		_ = oldInput.Close()
 	}
 	p.streamUp.Store(false)
-	cmd := exec.Command("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", sampleRate, "--channels", "2", "--latency", "10ms", "--properties", "application.name=klick,application.process.binary=klick,media.name=klick keyboard sounds,media.role=Game", "-")
+	cmd := exec.Command("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", sampleRate, "--channels", "2", "--latency", "5ms", "--properties", "application.name=klick,application.process.binary=klick,media.name=klick keyboard sounds,media.role=Game", "-")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -173,7 +207,10 @@ func (p *Player) mix() {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	voices := make([]voice, 0, 32)
+	mixed := make([]int32, frameBytes/2)
+	frame := make([]byte, frameBytes)
 	closed := false
+	restartDelay := 25 * time.Millisecond
 	for {
 		select {
 		case pcm, ok := <-p.queue:
@@ -204,7 +241,8 @@ func (p *Player) mix() {
 					break forDrain
 				}
 			}
-			mixed := make([]int32, frameBytes/2)
+			voiceCount := len(voices)
+			clear(mixed)
 			active := voices[:0]
 			for _, v := range voices {
 				end := v.offset + frameBytes
@@ -220,8 +258,7 @@ func (p *Player) mix() {
 				}
 			}
 			voices = active
-			frame := make([]byte, frameBytes)
-			gain := int32(len(voices))
+			gain := int32(voiceCount)
 			if gain < 1 {
 				gain = 1
 			}
@@ -244,24 +281,51 @@ func (p *Player) mix() {
 					return
 				default:
 				}
+				p.streamUp.Store(false)
+				// sounds queued while PipeWire was unavailable must not play late.
+				voices = voices[:0]
+				p.discardQueued()
 				log.Printf("PipeWire stream write failed: %v", err)
 				if restartErr := p.restartStream(); restartErr != nil {
-					p.streamUp.Store(false)
 					log.Printf("PipeWire stream restart failed: %v", restartErr)
-					select {
-					case <-p.stop:
-						return
-					case <-time.After(250 * time.Millisecond):
-					}
+				}
+				if !p.pause(restartDelay) {
+					return
+				}
+				if restartDelay < time.Second {
+					restartDelay *= 2
 				}
 				continue
 			}
+			restartDelay = 25 * time.Millisecond
 			if closed && len(voices) == 0 {
 				return
 			}
 		case <-p.stop:
 			return
 		}
+	}
+}
+
+func (p *Player) discardQueued() {
+	for {
+		select {
+		case <-p.queue:
+			p.dropped.Add(1)
+		default:
+			return
+		}
+	}
+}
+
+func (p *Player) pause(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-p.stop:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -281,44 +345,61 @@ func (p *Player) Play(code uint16) {
 	select {
 	case p.queue <- pcm:
 	default:
-		p.dropped.Add(1)
+		// prefer fresh key sounds over queued sounds that would arrive late.
+		select {
+		case <-p.queue:
+			p.dropped.Add(1)
+		default:
+		}
+		select {
+		case p.queue <- pcm:
+		default:
+			p.dropped.Add(1)
+		}
 	}
 }
 
+// available reports whether a PipeWire playback process is currently connected.
+func (p *Player) Available() bool { return p.streamUp.Load() }
+
 func (p *Player) Close() error {
-	if p.input != nil {
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			return nil
-		}
-		p.closed = true
-		close(p.stop)
+	p.mu.Lock()
+	if p.closed {
 		p.mu.Unlock()
-		p.streamMu.Lock()
-		if p.command != nil && p.command.Process != nil {
-			_ = p.command.Process.Kill()
-		}
-		p.streamMu.Unlock()
-		<-p.done
-		p.streamMu.Lock()
-		if p.input != nil {
-			_ = p.input.Close()
-		}
-		p.streamMu.Unlock()
+		<-p.closeDone
+		return p.closeErr
 	}
-	if p.command != nil {
-		p.streamMu.Lock()
-		cmd := p.command
-		p.streamMu.Unlock()
-		var err error
-		if cmd != nil {
-			err = cmd.Wait()
-		}
-		if n := p.dropped.Load(); n > 0 {
-			log.Printf("dropped %d sounds because the playback queue was full", n)
-		}
-		return err
+	p.closed = true
+	close(p.stop)
+	p.mu.Unlock()
+
+	// killing pw-cat unblocks the mixer's pipe write so shutdown does not wait
+	// for PipeWire to drain buffered audio.
+	p.streamMu.Lock()
+	cmd := p.command
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
 	}
-	return nil
+	p.streamMu.Unlock()
+	<-p.done
+
+	p.streamMu.Lock()
+	if p.input != nil {
+		_ = p.input.Close()
+	}
+	p.streamMu.Unlock()
+	if cmd != nil {
+		p.closeErr = cmd.Wait()
+		var exitErr *exec.ExitError
+		if errors.As(p.closeErr, &exitErr) {
+			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signal() == syscall.SIGKILL {
+				p.closeErr = nil
+			}
+		}
+	}
+	if n := p.dropped.Load(); n > 0 {
+		log.Printf("dropped %d sounds because playback was unavailable or the queue was full", n)
+	}
+	close(p.closeDone)
+	return p.closeErr
 }
