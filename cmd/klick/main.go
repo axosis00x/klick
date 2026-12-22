@@ -159,12 +159,7 @@ func main() {
 			}
 		}
 		if response, err := sendControl("stop"); err == nil {
-			for i := 0; i < 200; i++ {
-				if _, err := sendControl("ping"); err != nil {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			waitForListenerStop()
 			if *toggle && response == "stopping" {
 				return
 			}
@@ -314,6 +309,15 @@ func sendControl(command string) (string, error) {
 		return strings.TrimSpace(response), err
 	}
 	return "", nil
+}
+
+func waitForListenerStop() {
+	for {
+		if _, err := sendControl("ping"); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func selectedPack(name string) string {
