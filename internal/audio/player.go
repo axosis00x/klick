@@ -28,11 +28,13 @@ type Player struct {
 	input    io.WriteCloser
 	command  *exec.Cmd
 	mu       sync.Mutex
+	streamMu sync.RWMutex
 	rng      *rand.Rand
 	queue    chan []byte
 	done     chan struct{}
 	stop     chan struct{}
 	dropped  atomic.Uint64
+	streamUp atomic.Bool
 	closed   bool
 }
 
@@ -106,19 +108,59 @@ func New(pack *config.Pack, dir string) (*Player, error) {
 	if len(p.sounds) == 0 && len(p.defaults) == 0 {
 		return nil, fmt.Errorf("sound pack contains no decodable sounds")
 	}
+	if err := p.startStream(); err != nil {
+		return nil, err
+	}
+	go p.mix()
+	return p, nil
+}
+
+func (p *Player) startStream() error {
 	cmd := exec.Command("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", sampleRate, "--channels", "2", "--latency", "10ms", "--properties", "application.name=klick,application.process.binary=klick,media.name=klick keyboard sounds,media.role=Game", "-")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	cmd.Stdout = io.Discard
-	cmd.Stderr = os.Stderr
+	cmd.Stdout, cmd.Stderr = io.Discard, os.Stderr
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start PipeWire playback stream: %w", err)
+		return fmt.Errorf("start PipeWire playback stream: %w", err)
+	}
+	p.streamMu.Lock()
+	p.input, p.command = stdin, cmd
+	p.streamMu.Unlock()
+	p.streamUp.Store(true)
+	return nil
+}
+
+func (p *Player) restartStream() error {
+	select {
+	case <-p.stop:
+		return fmt.Errorf("playback stopped")
+	default:
+	}
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	oldInput, oldCmd := p.input, p.command
+	if oldCmd != nil && oldCmd.Process != nil {
+		_ = oldCmd.Process.Kill()
+		_ = oldCmd.Wait()
+	}
+	if oldInput != nil {
+		_ = oldInput.Close()
+	}
+	p.streamUp.Store(false)
+	cmd := exec.Command("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", sampleRate, "--channels", "2", "--latency", "10ms", "--properties", "application.name=klick,application.process.binary=klick,media.name=klick keyboard sounds,media.role=Game", "-")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stdout, cmd.Stderr = io.Discard, os.Stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("restart PipeWire playback stream: %w", err)
 	}
 	p.input, p.command = stdin, cmd
-	go p.mix()
-	return p, nil
+	p.streamUp.Store(true)
+	return nil
 }
 
 type voice struct {
@@ -193,14 +235,26 @@ func (p *Player) mix() {
 				}
 				binary.LittleEndian.PutUint16(frame[i*2:i*2+2], uint16(int16(sample)))
 			}
-			if _, err := p.input.Write(frame); err != nil {
+			p.streamMu.RLock()
+			stream := p.input
+			p.streamMu.RUnlock()
+			if _, err := stream.Write(frame); err != nil {
 				select {
 				case <-p.stop:
 					return
 				default:
 				}
 				log.Printf("PipeWire stream write failed: %v", err)
-				return
+				if restartErr := p.restartStream(); restartErr != nil {
+					p.streamUp.Store(false)
+					log.Printf("PipeWire stream restart failed: %v", restartErr)
+					select {
+					case <-p.stop:
+						return
+					case <-time.After(250 * time.Millisecond):
+					}
+				}
+				continue
 			}
 			if closed && len(voices) == 0 {
 				return
@@ -241,14 +295,26 @@ func (p *Player) Close() error {
 		p.closed = true
 		close(p.stop)
 		p.mu.Unlock()
+		p.streamMu.Lock()
 		if p.command != nil && p.command.Process != nil {
 			_ = p.command.Process.Kill()
 		}
+		p.streamMu.Unlock()
 		<-p.done
-		_ = p.input.Close()
+		p.streamMu.Lock()
+		if p.input != nil {
+			_ = p.input.Close()
+		}
+		p.streamMu.Unlock()
 	}
 	if p.command != nil {
-		err := p.command.Wait()
+		p.streamMu.Lock()
+		cmd := p.command
+		p.streamMu.Unlock()
+		var err error
+		if cmd != nil {
+			err = cmd.Wait()
+		}
 		if n := p.dropped.Load(); n > 0 {
 			log.Printf("dropped %d sounds because the playback queue was full", n)
 		}
