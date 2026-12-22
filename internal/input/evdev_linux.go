@@ -48,7 +48,9 @@ func hasKeyEvents(f *os.File) bool {
 	if errno != 0 {
 		return false
 	}
-	return hasBit(bits, 30) && hasBit(bits, 44) && hasBit(bits, 57)
+	keyboardKeys := hasBit(bits, 30) && hasBit(bits, 44) && hasBit(bits, 57)
+	mouseButtons := hasBit(bits, 272) || hasBit(bits, 273) || hasBit(bits, 274)
+	return keyboardKeys || mouseButtons
 }
 
 func hasBit(bits []byte, code int) bool {
