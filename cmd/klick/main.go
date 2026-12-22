@@ -101,7 +101,7 @@ func main() {
 		return
 	}
 	if *status {
-		if sendControl("ping") == nil {
+		if _, err := sendControl("ping"); err == nil {
 			fmt.Printf("listener: running\npack: %s\n", selectedPack(settings.ActivePack))
 			return
 		}
@@ -158,15 +158,15 @@ func main() {
 				log.Fatal(err)
 			}
 		}
-		if err := sendControl("stop"); err == nil {
-			if *toggle {
-				return
-			}
-			for i := 0; i < 100; i++ {
-				if sendControl("ping") != nil {
+		if response, err := sendControl("stop"); err == nil {
+			for i := 0; i < 200; i++ {
+				if _, err := sendControl("ping"); err != nil {
 					break
 				}
 				time.Sleep(10 * time.Millisecond)
+			}
+			if *toggle && response == "stopping" {
+				return
 			}
 		}
 		exe, err := os.Executable()
@@ -175,10 +175,22 @@ func main() {
 		}
 		cmd := exec.Command(exe, "--config", *configDir)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+		if err != nil {
+			log.Fatal(err)
+		}
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = devNull, devNull, devNull
 		if err := cmd.Start(); err != nil {
 			log.Fatal(err)
 		}
-		return
+		_ = devNull.Close()
+		for i := 0; i < 100; i++ {
+			if _, err := sendControl("ping"); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		log.Fatal("klick listener failed to start; run `klick` in a terminal to see the error")
 	}
 	control, err := net.Listen("unix", controlSocket())
 	if err != nil {
@@ -287,18 +299,22 @@ func main() {
 
 func controlSocket() string { return "@klick-" + fmt.Sprint(os.Getuid()) }
 
-func sendControl(command string) error {
+func sendControl(command string) (string, error) {
 	conn, err := net.DialTimeout("unix", controlSocket(), 100*time.Millisecond)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
 	_, err = fmt.Fprintln(conn, command)
-	if err == nil && (command == "ping" || command == "stop") {
-		_, err = bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return "", err
 	}
-	return err
+	if command == "ping" || command == "stop" {
+		response, err := bufio.NewReader(conn).ReadString('\n')
+		return strings.TrimSpace(response), err
+	}
+	return "", nil
 }
 
 func selectedPack(name string) string {
