@@ -162,6 +162,12 @@ func main() {
 			if *toggle {
 				return
 			}
+			for i := 0; i < 100; i++ {
+				if sendControl("ping") != nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 		}
 		exe, err := os.Executable()
 		if err != nil {
@@ -219,7 +225,6 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	stopped := make(chan struct{})
 	go func() {
 		for {
 			conn, err := control.Accept()
@@ -233,9 +238,8 @@ func main() {
 				case "ping":
 					_, _ = fmt.Fprintln(c, "running")
 				case "stop":
+					_, _ = fmt.Fprintln(c, "stopping")
 					stop()
-					<-stopped
-					_, _ = fmt.Fprintln(c, "stopped")
 				}
 			}(conn)
 		}
@@ -278,7 +282,6 @@ func main() {
 	workers.Wait()
 	_ = player.Close()
 	_ = control.Close()
-	close(stopped)
 	fmt.Println("klick stopped")
 }
 
@@ -290,6 +293,7 @@ func sendControl(command string) error {
 		return err
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
 	_, err = fmt.Fprintln(conn, command)
 	if err == nil && (command == "ping" || command == "stop") {
 		_, err = bufio.NewReader(conn).ReadString('\n')
