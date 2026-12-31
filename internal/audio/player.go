@@ -12,7 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -32,6 +32,13 @@ const (
 	pipeBytes   = 4096
 	fSetPipeSz  = 1031
 	maxSoundAge = 100 * time.Millisecond
+
+	minRestartDelay = 25 * time.Millisecond
+	maxRestartDelay = 5 * time.Second
+	// The pipe accepts a few frames even if pw-cat is about to exit, so only a
+	// stream that has lasted this long counts as healthy.
+	healthyStream = 5 * time.Second
+	cacheMaxAge = 30 * 24 * time.Hour
 )
 
 type request struct {
@@ -127,18 +134,25 @@ func decodeAll(pack *config.Pack, dir string) map[string][]byte {
 		}(name)
 	}
 	wg.Wait()
+	if cacheRoot != "" {
+		pruneCache(cacheRoot, time.Now().Add(-cacheMaxAge))
+	}
 	return out
 }
 
+// The cache is keyed by content because every Nix rebuild changes the path.
 func decode(path, cacheRoot string) ([]byte, error) {
+	source, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
 	var cachePath string
 	if cacheRoot != "" {
-		if info, err := os.Stat(path); err == nil {
-			key := fmt.Sprintf("%s:%d:%d", path, info.ModTime().UnixNano(), info.Size())
-			cachePath = filepath.Join(cacheRoot, fmt.Sprintf("%x.pcm", sha256.Sum256([]byte(key))))
-			if pcm, err := os.ReadFile(cachePath); err == nil && len(pcm) > 0 {
-				return pcm, nil
-			}
+		cachePath = filepath.Join(cacheRoot, fmt.Sprintf("%x.pcm", sha256.Sum256(source)))
+		if pcm, err := os.ReadFile(cachePath); err == nil && len(pcm) > 0 {
+			now := time.Now()
+			_ = os.Chtimes(cachePath, now, now)
+			return pcm, nil
 		}
 	}
 	pcm, err := exec.Command("ffmpeg", "-v", "error", "-i", path, "-f", "s16le",
@@ -147,12 +161,41 @@ func decode(path, cacheRoot string) ([]byte, error) {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
 	if cachePath != "" && len(pcm) > 0 {
-		tmp := cachePath + ".tmp-" + strconv.Itoa(os.Getpid())
-		if os.WriteFile(tmp, pcm, 0o600) == nil {
-			_ = os.Rename(tmp, cachePath)
-		}
+		writeCache(cachePath, pcm)
 	}
 	return pcm, nil
+}
+
+func writeCache(path string, pcm []byte) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return
+	}
+	_, err = tmp.Write(pcm)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+}
+
+func pruneCache(root string, cutoff time.Time) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.Contains(entry.Name(), ".pcm") {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(root, entry.Name()))
+		}
+	}
 }
 
 func trimLeadingSilence(pcm []byte) []byte {
@@ -246,7 +289,8 @@ func (p *Player) mix() {
 	voices := make([][]byte, 0, maxVoices)
 	mixed := make([]int32, frameBytes/2)
 	frame := make([]byte, frameBytes)
-	restartDelay := 25 * time.Millisecond
+	restartDelay := minRestartDelay
+	streamStart := time.Now()
 	for {
 		select {
 		case <-p.stop:
@@ -300,18 +344,20 @@ func (p *Player) mix() {
 			log.Printf("PipeWire stream write failed: %v", err)
 			voices = voices[:0]
 			p.reapStream()
+			if time.Since(streamStart) >= healthyStream {
+				restartDelay = minRestartDelay
+			}
 			select {
 			case <-p.stop:
 				return
 			case <-time.After(restartDelay):
 			}
-			restartDelay = min(2*restartDelay, time.Second)
+			restartDelay = min(2*restartDelay, maxRestartDelay)
 			if err := p.startStream(); err != nil {
 				log.Printf("PipeWire stream restart failed: %v", err)
 			}
-			continue
+			streamStart = time.Now()
 		}
-		restartDelay = 25 * time.Millisecond
 	}
 }
 
