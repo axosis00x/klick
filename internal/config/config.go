@@ -13,7 +13,31 @@ type Pack struct {
 	Mappings map[uint16]string `json:"-"`
 }
 
-// settings are optional user-wide defaults stored outside individual packs.
+// mechvibesToEvdev translates the libuiohook key codes used by Mechvibes sound
+// packs to Linux evdev codes.
+var mechvibesToEvdev = map[uint16]uint16{
+	3597:  117, // keypad equals
+	3612:  96,  // keypad enter
+	3613:  97,  // right ctrl
+	3637:  98,  // keypad slash
+	3639:  99,  // print screen
+	3640:  100, // right alt
+	3653:  119, // pause
+	3655:  102, // home
+	3657:  104, // page up
+	3663:  107, // end
+	3665:  109, // page down
+	3666:  110, // insert
+	3667:  111, // delete
+	3675:  125, // left super
+	3676:  126, // right super
+	3677:  127, // menu
+	57416: 103, // up
+	57419: 105, // left
+	57421: 106, // right
+	57424: 108, // down
+}
+
 type Settings struct {
 	ActivePack      string `json:"active_pack"`
 	EnableTrackpads bool   `json:"enable_trackpads"`
@@ -68,6 +92,14 @@ func Load(dir string) (*Pack, error) {
 			return nil, fmt.Errorf("invalid keycode %q", k)
 		}
 		p.Mappings[uint16(n)] = v
+	}
+	for from, to := range mechvibesToEvdev {
+		if name, ok := p.Mappings[from]; ok {
+			if _, exists := p.Mappings[to]; !exists {
+				p.Mappings[to] = name
+			}
+			delete(p.Mappings, from)
+		}
 	}
 	return p, nil
 }
