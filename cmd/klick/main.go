@@ -295,16 +295,16 @@ func main() {
 	var activeMu sync.Mutex
 	var workers sync.WaitGroup
 	for ctx.Err() == nil {
-		devices, err := input.Discover(*trackpads)
+		devices, err := input.Discover(*trackpads, func(path string) bool {
+			activeMu.Lock()
+			defer activeMu.Unlock()
+			return active[path]
+		})
 		if err != nil {
 			log.Printf("device scan: %v", err)
 		}
 		for _, d := range devices {
 			activeMu.Lock()
-			if active[d.Path] {
-				activeMu.Unlock()
-				continue
-			}
 			active[d.Path] = true
 			activeMu.Unlock()
 			workers.Add(1)

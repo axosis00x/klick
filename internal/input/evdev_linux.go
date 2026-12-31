@@ -4,6 +4,7 @@ package input
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,13 +15,16 @@ import (
 
 type Device struct{ Path, Name string }
 
-func Discover(trackpads bool) ([]Device, error) {
+func Discover(trackpads bool, skip func(path string) bool) ([]Device, error) {
 	paths, err := filepath.Glob("/dev/input/event*")
 	if err != nil {
 		return nil, err
 	}
 	var out []Device
 	for _, path := range paths {
+		if skip(path) {
+			continue
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			continue
@@ -72,48 +76,40 @@ func readName(f *os.File) string {
 	return string(buf)
 }
 
+// sizeof(struct input_event) on 64-bit systems
+const eventSize = 24
+
 func (d Device) Listen(ctx context.Context, key func(uint16)) error {
-	fd, err := syscall.Open(d.Path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	f, err := os.OpenFile(d.Path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
-	defer syscall.Close(fd)
-	// linux input_event is 24 bytes on 64-bit systems (timeval + type/code/value).
-	buf := make([]byte, 24)
+	defer f.Close()
+	// Closing the file unblocks a pending Read.
+	defer context.AfterFunc(ctx, func() { _ = f.Close() })()
+	buf := make([]byte, 64*eventSize)
 	for {
+		n, err := f.Read(buf)
 		if ctx.Err() != nil {
 			return nil
 		}
-		poll := struct {
-			fd      int32
-			events  int16
-			revents int16
-		}{fd: int32(fd), events: 1}
-		_, _, errno := syscall.Syscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&poll)), 1, 10)
-		if errno == syscall.EINTR {
-			continue
-		}
-		if errno != 0 {
-			return errno
-		}
-		if poll.revents == 0 {
-			continue
-		}
-		n, err := syscall.Read(fd, buf)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+			if errors.Is(err, syscall.EINTR) {
 				continue
 			}
 			return err
 		}
-		if n != len(buf) {
+		if n%eventSize != 0 {
 			return fmt.Errorf("short evdev event: %d bytes", n)
 		}
-		if binary.LittleEndian.Uint16(buf[16:18]) == 1 && binary.LittleEndian.Uint32(buf[20:24]) == 1 {
-			key(binary.LittleEndian.Uint16(buf[18:20]))
+		pressedKeys(buf[:n], key)
+	}
+}
+
+func pressedKeys(events []byte, key func(uint16)) {
+	for ; len(events) >= eventSize; events = events[eventSize:] {
+		if binary.LittleEndian.Uint16(events[16:]) == 1 && binary.LittleEndian.Uint32(events[20:]) == 1 {
+			key(binary.LittleEndian.Uint16(events[18:]))
 		}
 	}
 }
