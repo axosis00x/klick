@@ -66,18 +66,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if _, err := os.Stat(settingsPath); os.IsNotExist(err) {
-		if err := config.SaveSettings(settingsPath, settings); err != nil {
-			log.Fatal(err)
-		}
-	}
 	if *listPacks {
-		root := os.Getenv("KLICK_DATA_DIR")
-		if root == "" {
-			root = filepath.Join("assets", "soundpacks")
-		}
-		names := map[string]bool{"default": true}
-		for _, dir := range []string{root, filepath.Join(*configDir, "soundpacks")} {
+		names := map[string]bool{}
+		for _, dir := range []string{bundledPackRoot(), filepath.Join(*configDir, "soundpacks")} {
 			entries, _ := os.ReadDir(dir)
 			for _, entry := range entries {
 				if entry.IsDir() {
@@ -120,14 +111,10 @@ func main() {
 		return
 	}
 	if *checkConfig {
-		root := os.Getenv("KLICK_DATA_DIR")
-		if root == "" {
-			root = filepath.Join("assets", "soundpacks")
-		}
 		name := selectedPack(settings.ActivePack)
-		dir := filepath.Join(root, name)
-		if userDir := filepath.Join(*configDir, "soundpacks", name); fileExists(filepath.Join(userDir, "config.json")) {
-			dir = userDir
+		dir, ok := findPack(*configDir, name)
+		if !validPackName(name) || !ok {
+			log.Fatalf("sound pack %q not found", name)
 		}
 		pack, err := config.Load(dir)
 		if err != nil {
@@ -166,13 +153,16 @@ func main() {
 		}
 		defer guard.Close()
 		waitForListenerStop(*configDir)
-		launchListener(*configDir, false)
+		launchListener(*configDir, false, *trackpads)
 		return
 	}
 	if *toggle || *pack != "" {
 		if *pack != "" {
-			if *pack == "." || *pack == ".." || strings.ContainsAny(*pack, `/\\`) {
+			if !validPackName(*pack) {
 				log.Fatalf("invalid pack name %q", *pack)
+			}
+			if _, ok := findPack(*configDir, *pack); !ok {
+				log.Fatalf("sound pack %q not found; run `klick --list-packs` to see the available packs", *pack)
 			}
 			settings.ActivePack = *pack
 			if err := config.SaveSettings(settingsPath, settings); err != nil {
@@ -186,13 +176,13 @@ func main() {
 				return
 			}
 			if err == nil && state == "stopping" {
-				launchResume(*configDir)
+				launchListener(*configDir, true, *trackpads)
 				return
 			}
 		} else if _, err := sendControl("stop", *configDir); err == nil {
 			waitForListenerStop(*configDir)
 		}
-		launchListener(*configDir, false)
+		launchListener(*configDir, false, *trackpads)
 		for i := 0; i < 3000; i++ {
 			if response, err := sendControl("ping", *configDir); err == nil && (response == "running" || (*toggle && response == "starting")) {
 				return
@@ -222,6 +212,11 @@ func main() {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
+				// Abstract sockets have no file permissions.
+				if !sameUser(c) {
+					return
+				}
+				_ = c.SetDeadline(time.Now().Add(time.Second))
 				command, _ := bufio.NewReader(c).ReadString('\n')
 				switch strings.TrimSpace(command) {
 				case "ping":
@@ -248,32 +243,25 @@ func main() {
 			}(conn)
 		}
 	}()
-	name := strings.TrimSpace(*pack)
-	if name == "" {
-		name = settings.ActivePack
-	}
+	name := selectedPack(settings.ActivePack)
 	if !*trackpads {
 		*trackpads = settings.EnableTrackpads
 	}
-	if name == "" {
-		name = "default"
-	}
-	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+	if !validPackName(name) {
 		log.Fatalf("invalid pack name %q", name)
 	}
-	packRoot := os.Getenv("KLICK_DATA_DIR")
-	if packRoot == "" {
-		packRoot = filepath.Join("assets", "soundpacks")
-	}
-	// User-installed packs override built-in packs with the same name.
-	userPackRoot := filepath.Join(*configDir, "soundpacks")
-	if _, err := os.Stat(filepath.Join(userPackRoot, name, "config.json")); err == nil {
-		packRoot = userPackRoot
-	}
-	assetDir := filepath.Join(packRoot, name)
-	if _, err := os.Stat(filepath.Join(assetDir, "config.json")); err != nil && name != "default" {
+	assetDir, ok := findPack(*configDir, name)
+	if !ok && name != "default" {
 		log.Printf("pack %q unavailable; using default", name)
-		assetDir = filepath.Join(packRoot, "default")
+		assetDir, ok = findPack(*configDir, "default")
+	}
+	if !ok {
+		log.Fatal("no sound packs found; set KLICK_DATA_DIR to the soundpacks directory")
+	}
+	if _, err := os.Stat(settingsPath); os.IsNotExist(err) {
+		if err := config.SaveSettings(settingsPath, settings); err != nil {
+			log.Printf("could not create settings file: %v", err)
+		}
 	}
 	cfg, err := config.Load(assetDir)
 	if err != nil {
@@ -323,7 +311,6 @@ func main() {
 		case <-ctx.Done():
 		case <-time.After(3 * time.Second):
 		}
-		// Device workers exit when their file descriptor closes; rescanning handles hotplug.
 	}
 	workers.Wait()
 	_ = player.Close()
@@ -358,7 +345,7 @@ func sendControl(command, configDir string) (string, error) {
 	return "", nil
 }
 
-func launchListener(configDir string, wait bool) {
+func launchListener(configDir string, wait, trackpads bool) {
 	exe, err := os.Executable()
 	if err != nil {
 		log.Fatal(err)
@@ -366,6 +353,9 @@ func launchListener(configDir string, wait bool) {
 	args := []string{"--config", configDir}
 	if wait {
 		args = append(args, "--resume")
+	}
+	if trackpads {
+		args = append(args, "--trackpads")
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -380,8 +370,6 @@ func launchListener(configDir string, wait bool) {
 	_ = devNull.Close()
 }
 
-func launchResume(configDir string) { launchListener(configDir, true) }
-
 func resumeSocket(configDir string) string {
 	return controlSocket(configDir) + "-resume"
 }
@@ -393,6 +381,60 @@ func waitForListenerStop(configDir string) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func sameUser(c net.Conn) bool {
+	unixConn, ok := c.(*net.UnixConn)
+	if !ok {
+		return false
+	}
+	raw, err := unixConn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var cred *syscall.Ucred
+	var credErr error
+	if err := raw.Control(func(fd uintptr) {
+		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil || credErr != nil {
+		return false
+	}
+	return int(cred.Uid) == os.Getuid()
+}
+
+func bundledPackRoot() string {
+	if root := os.Getenv("KLICK_DATA_DIR"); root != "" {
+		return root
+	}
+	local := filepath.Join("assets", "soundpacks")
+	candidates := []string{local}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(dir, local),
+			filepath.Join(dir, "..", "share", "klick", "soundpacks"))
+	}
+	for _, dir := range candidates {
+		if fileExists(filepath.Join(dir, "default", "config.json")) {
+			return dir
+		}
+	}
+	return local
+}
+
+// User-installed packs override bundled packs with the same name.
+func findPack(configDir, name string) (string, bool) {
+	for _, root := range []string{filepath.Join(configDir, "soundpacks"), bundledPackRoot()} {
+		dir := filepath.Join(root, name)
+		if fileExists(filepath.Join(dir, "config.json")) {
+			return dir, true
+		}
+	}
+	return "", false
+}
+
+func validPackName(name string) bool {
+	return name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
 }
 
 func selectedPack(name string) string {
