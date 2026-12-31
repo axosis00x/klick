@@ -34,6 +34,15 @@ same name. `settings.json` stores `active_pack` and `enable_trackpads`.
 `-config DIR` changes the user config directory and `-trackpads` enables
 touchpad devices.
 
+Mappings use Linux evdev key codes. Mechvibes codes for the arrow, navigation,
+right-hand modifier and keypad keys are translated automatically.
+
+Bundled packs are looked up in `$KLICK_DATA_DIR`, then `assets/soundpacks` in
+the current directory or beside the executable, then `../share/klick/soundpacks`
+relative to the executable. Decoded audio is cached in
+`${XDG_CACHE_HOME:-~/.cache}/klick/audio`; it is safe to delete, and entries
+unused for 30 days are removed automatically.
+
 Audio uses one persistent PipeWire stream (`pw-cat`) and `ffmpeg` to decode the
 sound pack before playback. The stream appears as `klick` in volume mixers such
 as `pavucontrol`. Run as your normal user, never as root.
